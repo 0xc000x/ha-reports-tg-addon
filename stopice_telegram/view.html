@@ -139,7 +139,7 @@ async function loadZones(fit) {
     });
     zoneLayer.addLayer(c);
   }
-  if (fit && zoneLayer.getLayers().length) {
+  if (fit && !FOCUS && zoneLayer.getLayers().length) {
     requestAnimationFrame(() => {
       map.invalidateSize();
       map.fitBounds(zoneLayer.getBounds(), { padding: [20, 20], maxZoom: 13 });
@@ -147,34 +147,92 @@ async function loadZones(fit) {
   }
 }
 
+function buildPopup(items) {
+  const box = el("div", "popup");
+  items.slice().reverse().forEach((r, i) => {
+    if (i) box.append(el("hr"));
+    box.append(el("b", "", r.status || ""), el("div", "", r.address || ""), el("div", "muted", r.created || ""));
+    if (r.description) box.append(el("div", "desc", r.description));
+    const src = el("div", "src", r.source || "");
+    if (r.url) {
+      const a = el("a", "", "открыть");
+      a.href = r.url; a.target = "_blank"; a.rel = "noopener";
+      src.append(" · ", a);
+    }
+    box.append(src);
+  });
+  return box;
+}
+
+let reportMarkers = [];
+
 async function loadReports() {
   try {
     const data = await getJSON("api/reports?today=1");
     reportLayer.clearLayers();
+    reportMarkers = [];
     let n = 0;
     for (const group of groupReports(data.reports)) {
       n += group.items.length;
-      const box = el("div", "popup");
-      group.items.slice().reverse().forEach((r, i) => {
-        if (i) box.append(el("hr"));
-        box.append(el("b", "", r.status || ""), el("div", "", r.address || ""), el("div", "muted", r.created || ""));
-        if (r.description) box.append(el("div", "desc", r.description));
-        const src = el("div", "src", r.source || "");
-        if (r.url) {
-          const a = el("a", "", "открыть");
-          a.href = r.url; a.target = "_blank"; a.rel = "noopener";
-          src.append(" · ", a);
-        }
-        box.append(src);
-      });
-      reportLayer.addLayer(reportMarker(group, box));
+      const marker = reportMarker(group, buildPopup(group.items));
+      reportMarkers.push({ marker, group });
+      reportLayer.addLayer(marker);
     }
+    if (FOCUS && !focusMarker) requestAnimationFrame(applyFocus);
     const today = new Date().toLocaleDateString("ru-RU", { day: "numeric", month: "long", timeZone: "America/Los_Angeles" });
     document.getElementById("title").textContent = `Репорты за ${today}`;
     document.getElementById("count").textContent = n ? `${n} шт. в зонах` : "пока нет";
   } catch (err) {
     document.getElementById("count").textContent = "не удалось загрузить";
   }
+}
+
+// --- открытие из уведомления: ?focus=<uid>&lat=..&lon=..&s=статус&a=адрес&d=описание&t=время ---
+// карта показывает этот репорт с открытой карточкой и вашу GPS-метку рядом
+const FOCUS = (() => {
+  const q = new URLSearchParams(location.search);
+  const lat = parseFloat(q.get("lat")), lon = parseFloat(q.get("lon"));
+  if (!q.get("focus") && !isFinite(lat)) return null;
+  return { uid: q.get("focus"), lat, lon, status: q.get("s") || "", address: q.get("a") || "",
+    description: q.get("d") || "", source: q.get("src") || "", ts: +q.get("t") || 0 };
+})();
+let focusMarker = null, focusFitted = false;
+
+function fitFocus() {
+  if (!focusMarker) return;
+  map.invalidateSize();  // страница только что загрузилась — размер карты мог ещё не устояться
+  const target = focusMarker.getLatLng();
+  // сверху оставляем место под карточку репорта, чтобы она не закрыла ни репорт, ни вас
+  const size = map.getSize();
+  const top = Math.round(Math.min(300, size.y * 0.45)), side = Math.round(Math.min(50, size.x * 0.1));
+  const pad = { paddingTopLeft: [side, top], paddingBottomRight: [side, Math.round(size.y * 0.08)], maxZoom: 15, animate: false };
+  if (meLatLng) {
+    map.fitBounds(L.latLngBounds([target, meLatLng]), pad);
+    focusFitted = true;
+  } else {
+    map.fitBounds(L.latLngBounds([target, target]), { ...pad, maxZoom: 14 });
+  }
+  focusMarker.openPopup();
+}
+
+function applyFocus() {
+  if (!FOCUS || focusMarker) return;
+  // ищем точку на карте: по id репорта или рядом с координатами из уведомления
+  for (const { marker, group } of reportMarkers) {
+    const hit = group.items.some((r) => r.uid === FOCUS.uid)
+      || (isFinite(FOCUS.lat) && map.distance([group.lat, group.lon], [FOCUS.lat, FOCUS.lon]) <= 400);
+    if (hit) { focusMarker = marker; break; }
+  }
+  if (!focusMarker && isFinite(FOCUS.lat)) {
+    // репорта нет на карте (он вне зон) — показываем его по данным из уведомления
+    const created = FOCUS.ts ? new Date(FOCUS.ts * 1000).toLocaleString("ru-RU",
+      { timeZone: "America/Los_Angeles", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "";
+    const item = { status: FOCUS.status, address: FOCUS.address, description: FOCUS.description,
+      source: FOCUS.source, created };
+    const group = { lat: FOCUS.lat, lon: FOCUS.lon, ts: FOCUS.ts, items: [item] };
+    focusMarker = reportMarker(group, buildPopup(group.items)).addTo(map);
+  }
+  fitFocus();
 }
 
 // --- метка своего устройства: координаты берёт браузер и никуда их не отправляет ---
@@ -213,6 +271,7 @@ map.on("locationfound", (e) => {
   const btn = document.querySelector(".locate-btn");
   if (btn) { btn.title = "Где я"; btn.style.opacity = ""; }
   if (centerOnFix) { centerOnFix = false; map.setView(e.latlng, Math.max(map.getZoom(), 13)); }
+  if (focusMarker && !focusFitted) fitFocus();  // первая GPS-метка: показать и её, и репорт
 });
 
 map.on("locationerror", () => {

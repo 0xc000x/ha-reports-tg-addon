@@ -9,6 +9,7 @@ import math
 import os
 import re
 import time
+import urllib.parse
 import urllib.request
 
 API = "http://supervisor/core/api"
@@ -101,6 +102,14 @@ def detect_platforms():
     return platforms
 
 
+def focus_url(map_url, r, lat, lon, ts):
+    """Ссылка на общую карту, которая откроется на этом репорте с его карточкой."""
+    params = {"focus": r.get("uid") or "", "lat": f"{lat:.6f}", "lon": f"{lon:.6f}", "t": int(ts),
+              "s": str(r.get("status") or ""), "a": str(r.get("address") or ""),
+              "d": str(r.get("description") or "")[:400], "src": str(r.get("source") or "")}
+    return map_url + ("&" if "?" in map_url else "?") + urllib.parse.urlencode(params)
+
+
 def notify(service, title, message, data):
     service = service.split(".", 1)[1] if service.startswith("notify.") else service
     _request("POST", f"/services/notify/{service}", {"title": title, "message": message, "data": data})
@@ -170,7 +179,8 @@ class GeoAlerts:
                     actions.append({"action": "URI", "title": "Общая карта", "uri": map_url})
                 data = {"tag": f"ice_{r.get('uid')}", "ttl": 0, "priority": "high",
                         "channel": "ICE Monitor", "importance": "high", "actions": actions,
-                        "clickAction": map_url or f"https://maps.google.com/?q={rlat},{rlon}",
+                        "clickAction": focus_url(map_url, r, rlat, rlon, rts) if map_url
+                        else f"https://maps.google.com/?q={rlat},{rlon}",
                         "push": {"interruption-level": "time-sensitive"}}
                 loud = p.get("critical", True) is not False  # можно отключить для конкретного телефона
                 if radius == 1 and loud:
