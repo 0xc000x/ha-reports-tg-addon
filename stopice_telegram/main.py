@@ -22,7 +22,7 @@ except Exception:
     PACIFIC = None
 LOCAL_TZ = PACIFIC or timezone(timedelta(hours=-8))  # время репортов stopice — тихоокеанское
 
-VERSION = "1.14.0"
+VERSION = "1.15.0"
 USER_AGENT = f"ICE-Monitor-HomeAssistant-Addon/{VERSION}"
 HERE = Path(__file__).resolve().parent
 OPTIONS_FILE = Path("/data/options.json")  # настройки add-on'а Home Assistant
@@ -786,6 +786,8 @@ def main():
             log(f"Не удалось сохранить репорты для карты: {e}")
         try:
             import web
+            if os.environ.get("SUPERVISOR_TOKEN"):
+                web.refresh_places(runtime, log)
             if web.publish_public(runtime, state, bool(cfg.get("public_page")), log):
                 save_state(state)
             url = web.public_url(runtime, state) if cfg.get("public_page") else None

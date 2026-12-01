@@ -112,6 +112,36 @@ fetch("{page}?t=" + Date.now(), {{ cache: "no-store" }})
 PUBLIC_ROOT = Path("/homeassistant/www")  # отдаётся Home Assistant без входа по адресу /local/...
 
 
+def refresh_places(runtime, log):
+    """Зоны HA, которые опция public_zones разрешает показывать на публичной карте; остальные туда не попадают."""
+    places = runtime.setdefault("places", {})
+    logged = runtime.setdefault("places_logged", set())
+
+    def log_once(message):  # вызывается каждый цикл — одну и ту же ошибку пишем один раз
+        if message not in logged:
+            logged.add(message)
+            log(message)
+
+    for entity_id in runtime["cfg"].get("public_zones") or []:
+        entity_id = str(entity_id).strip()
+        if not re.fullmatch(r"zone\.[a-z0-9_]+", entity_id):  # только зоны: людей и телефоны публиковать нельзя
+            log_once(f"public_zones: «{entity_id}» — не зона, пропускаю")
+            continue
+        req = urllib.request.Request(f"http://supervisor/core/api/states/{entity_id}",
+                                     headers={"Authorization": f"Bearer {SUPERVISOR_TOKEN}"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                a = json.loads(resp.read())["attributes"]
+            places[entity_id] = {"entity_id": entity_id, "attributes": {
+                k: a.get(k) for k in ("latitude", "longitude", "radius", "friendly_name", "icon")}}
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                places.pop(entity_id, None)
+            log_once(f"public_zones: {entity_id}: " + ("нет такой зоны" if e.code == 404 else f"ошибка {e.code}"))
+        except Exception as e:  # HA перезапускается — оставляем прошлые данные
+            log_once(f"public_zones: {entity_id}: {e}")
+
+
 def publish_public(runtime, state, enabled, log):
     """Публичная страница просмотра в /config/www: открывается без входа, в том числе через Home Assistant Cloud."""
     token = state.get("public_token")
@@ -139,6 +169,7 @@ def publish_public(runtime, state, enabled, log):
         if not (folder / name).exists() or (folder / name).read_text(encoding="utf-8") != loader:
             (folder / name).write_text(loader, encoding="utf-8")
     data = {"locations": runtime["cfg"]["locations"], "reports": today_reports(runtime),
+            "places": list(runtime.get("places", {}).values()),
             "generated": datetime.now(runtime.get("tz")).isoformat()}
     tmp = folder / "data.json.tmp"
     tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
@@ -259,6 +290,8 @@ def start(runtime, port, log):
                 self.send(200, VIEW.read_bytes(), "text/html; charset=utf-8")
             elif path == "/api/locations":
                 self.send(200, {"locations": runtime["cfg"]["locations"]})
+            elif path == "/api/places":
+                self.send(200, {"places": list(dict(runtime.get("places", {})).values())})
             elif path == "/api/geocode" and self.is_admin():
                 query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("q", [""])[0]
                 try:

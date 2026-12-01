@@ -326,6 +326,9 @@ if (PANEL) {
   loadPeople();
   setInterval(loadPeople, 15000);
 
+}
+
+{
   // свои места (дом, офис…) — зоны Home Assistant: Настройки → Области и зоны → Зоны
   map.createPane("places").style.zIndex = 645;  // над зонами ICE Monitor, под репортами
   const placeLayer = L.layerGroup().addTo(map);
@@ -333,23 +336,31 @@ if (PANEL) {
   const mdiCss = document.createElement("link");
   mdiCss.rel = "stylesheet";
   mdiCss.href = "https://cdn.jsdelivr.net/npm/@mdi/font@7.4.47/css/materialdesignicons.min.css";
-  document.head.append(mdiCss);
   const placeIcon = (s) => {
     const m = /^mdi:([a-z0-9-]+)$/.exec(s.attributes.icon || "");
     if (m) return `<i class="mdi mdi-${m[1]}"></i>`;
     return s.entity_id === "zone.home" ? "🏠" : "📍";
   };
   let placesKey = "";
-  const loadPlaces = () => {
-    const hass = parentHass();
-    if (!hass) return;
-    const zones = Object.values(hass.states).filter((s) => s.entity_id.startsWith("zone.")
+  // в панели HA — все зоны из самого HA; на публичной карте — только разрешённые опцией public_zones
+  const publicZones = async () => ((await getJSON("api/places")).places || []);
+  const loadPlaces = async () => {
+    let states;
+    if (PANEL) {
+      const hass = parentHass();
+      if (!hass) return;
+      states = Object.values(hass.states);
+    } else {
+      try { states = await publicZones(); } catch (e) { return; }
+    }
+    const zones = states.filter((s) => s.entity_id.startsWith("zone.")
       && !s.entity_id.startsWith("zone.ice_monitor_") && isFinite(+s.attributes.latitude));
     const key = JSON.stringify(zones.map((s) => [s.entity_id, s.attributes.latitude, s.attributes.longitude,
       s.attributes.radius, s.attributes.friendly_name, s.attributes.icon]));
     if (key === placesKey) return;  // перерисовываем, только если зоны поменялись
     placesKey = key;
     placeLayer.clearLayers();
+    if (zones.length && !mdiCss.isConnected) document.head.append(mdiCss);
     for (const s of zones) {
       const lat = +s.attributes.latitude, lon = +s.attributes.longitude;
       const name = s.attributes.friendly_name || s.entity_id;
