@@ -22,7 +22,7 @@ except Exception:
     PACIFIC = None
 LOCAL_TZ = PACIFIC or timezone(timedelta(hours=-8))  # время репортов stopice — тихоокеанское
 
-VERSION = "1.13.1"
+VERSION = "1.14.0"
 USER_AGENT = f"ICE-Monitor-HomeAssistant-Addon/{VERSION}"
 HERE = Path(__file__).resolve().parent
 OPTIONS_FILE = Path("/data/options.json")  # настройки add-on'а Home Assistant
@@ -763,6 +763,14 @@ def main():
         geo = GeoAlerts(log, cfg.get("alarm_tts_text"))
         log("Уведомления по геопозиции: " + ", ".join(
             f"{p.get('person')} → {p.get('notify')}" for p in cfg["geo_alerts"]))
+    if cfg.get("zone_alerts") and os.environ.get("SUPERVISOR_TOKEN"):
+        from zone_alerts import ZoneAlerts
+        zones = ZoneAlerts(cfg, STATE_FILE.with_name("zone_alerts.json"), log)
+        if zones.phones:
+            log("Уведомления о зонах: " + ", ".join(z["zone"] for z in zones.zones))
+            zones.start()
+        else:
+            log("Уведомления о зонах: заполните geo_alerts — неизвестно, на какие телефоны слать")
     announce_update(cfg, state)
     started = False
     while True:

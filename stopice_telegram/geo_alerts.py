@@ -177,10 +177,10 @@ class GeoAlerts:
                 actions = [{"action": "URI", "title": "Локация", "uri": f"https://maps.google.com/?q={rlat},{rlon}"}]
                 if map_url:
                     actions.append({"action": "URI", "title": "Общая карта", "uri": map_url})
+                link = focus_url(map_url, r, rlat, rlon, rts) if map_url else f"https://maps.google.com/?q={rlat},{rlon}"
                 data = {"tag": f"ice_{r.get('uid')}", "ttl": 0, "priority": "high",
                         "channel": "ICE Monitor", "importance": "high", "actions": actions,
-                        "clickAction": focus_url(map_url, r, rlat, rlon, rts) if map_url
-                        else f"https://maps.google.com/?q={rlat},{rlon}",
+                        "clickAction": link, "url": link,  # Android и iPhone
                         "push": {"interruption-level": "time-sensitive"}}
                 loud = p.get("critical", True) is not False  # можно отключить для конкретного телефона
                 if radius == 1 and loud:
