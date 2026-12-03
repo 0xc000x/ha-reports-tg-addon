@@ -1,5 +1,5 @@
 name: ICE Monitor
-version: "1.15.1"
+version: "1.15.2"
 slug: stopice_telegram
 description: Репорты об ICE из нескольких источников (stopice.net, antifreeze.app, iceout.org, Telegram-каналы) рядом с вами — в Telegram
 url: https://github.com/0xc000x/ha-reports-tg-addon
@@ -62,6 +62,7 @@ schema:
   zone_alerts:
     - zone: str
       person: str?
+      group: str?
       radius_miles: float(0.1,100)?
       critical: bool?
   alarm_tts_text: str?

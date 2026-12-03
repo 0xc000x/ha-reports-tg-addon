@@ -14,7 +14,7 @@ DEFAULT_LEVELS = (1.0, 3.0)
 REARM = 1.2  # уровень снова взводится, когда человек отъехал на 20% дальше его границы (защита от дрожания GPS)
 MAX_ACCURACY_METERS = 1600  # более грубым координатам не верим
 METERS_PER_MILE = 1609.344
-COOLDOWN_SECONDS = 30 * 60  # зоны с одним названием: тот же уровень не чаще раза в 30 минут
+COOLDOWN_SECONDS = 30 * 60  # зоны одной группы: тот же уровень не чаще раза в 30 минут
 
 
 def get_place(entity_id):
@@ -87,7 +87,7 @@ class ZoneAlerts:
             except Exception as e:
                 self._error("platforms", f"Зоны: не удалось определить, где iPhone, а где Android: {e}")
         cache, before = {}, json.dumps(self.state)
-        # зоны с одинаковым названием (например, несколько отелей) — одно уведомление на телефон и уровень
+        # зоны одной группы (поле group, иначе одинаковое название) — одно уведомление на телефон и уровень
         groups = {}
         for z in self.zones:
             zone = self._place(z["zone"], cache)
@@ -106,7 +106,8 @@ class ZoneAlerts:
                 key = f"{p['person']}|{p['notify']}|{z['zone']}|{zone[0]:.5f},{zone[1]:.5f}|{levels}"
                 level, alert = next_level(self.state.get(key), miles, levels)
                 if alert:
-                    groups.setdefault((n, zone[2].strip().casefold(), level), []).append((miles, z, zone, key, who))
+                    label = str(z.get("group") or zone[2]).strip()
+                    groups.setdefault((n, label.casefold(), level), []).append((miles, z, zone, key, who, label))
                 else:
                     self.state[key] = level
 
@@ -115,21 +116,21 @@ class ZoneAlerts:
         for (n, name, level), hits in groups.items():
             p = self.phones[n]
             hits.sort(key=lambda h: h[0])
-            miles, z, zone, _, who = hits[0]
+            miles, z, zone, _, who, label = hits[0]
             # эти же места на этом или более близком уровне недавно уже были — не повторяем
             ckey = f"{p['person']}|{p['notify']}|{name}"
             recent = cooldown.get(ckey, {})
             if not any(float(lv) <= level and now - ts < COOLDOWN_SECONDS for lv, ts in recent.items()):
                 try:
-                    self._send(p, z, zone, hits, level)
+                    self._send(p, z, zone, hits, level, label)
                 except Exception as e:
                     self._error(f"send|{ckey}", f"Зоны: не удалось отправить {p['notify']}: {e}")
                     continue  # уровни не запоминаем — повторим на следующей проверке
                 recent[str(level)] = now
                 cooldown[ckey] = recent
                 ids = ", ".join(h[1]["zone"] for h in hits)
-                self.log(f"Зона «{zone[2]}»: уведомление {who[2]} ({miles:.1f} mi; {ids})")
-            for _, _, _, key, _ in hits:
+                self.log(f"Зона «{label}»: уведомление {who[2]} ({miles:.1f} mi; {ids})")
+            for _, _, _, key, _, _ in hits:
                 self.state[key] = level
         for ckey in list(cooldown):  # старые отметки не копим
             cooldown[ckey] = {lv: ts for lv, ts in cooldown[ckey].items() if now - ts < COOLDOWN_SECONDS}
@@ -140,12 +141,15 @@ class ZoneAlerts:
             tmp.write_text(json.dumps(self.state), encoding="utf-8")
             tmp.replace(self.state_file)
 
-    def _send(self, p, z, zone, hits, level):
-        """hits — подъезды к зонам с одним названием, ближайшая первой."""
+    def _send(self, p, z, zone, hits, level, label):
+        """hits — подъезды к зонам одной группы, ближайшая первой."""
         unit = "мили" if level == 1 else "миль"
         count = f" ({len(hits)} шт.)" if len(hits) > 1 else ""
-        title = f"{'ВНИМАНИЕ! ' if level <= 1 else ''}{zone[2]}{count} в радиусе {level:g} {unit}"
-        message = ", ".join(f"{h[0]:.1f}" for h in hits) + " mi от вас"
+        title = f"{'ВНИМАНИЕ! ' if level <= 1 else ''}{label}{count} в радиусе {level:g} {unit}"
+        if any(h[2][2].strip().casefold() != label.casefold() for h in hits):  # у мест свои названия — перечисляем
+            message = "\n".join(f"{h[2][2]} — {h[0]:.1f} mi" for h in hits)
+        else:
+            message = ", ".join(f"{h[0]:.1f}" for h in hits) + " mi от вас"
         link = f"https://maps.google.com/?q={zone[0]},{zone[1]}"
         data = {"tag": f"ice_zone_{z['zone']}", "ttl": 0, "priority": "high", "channel": "ICE Monitor",
                 "importance": "high", "clickAction": link, "url": link,
