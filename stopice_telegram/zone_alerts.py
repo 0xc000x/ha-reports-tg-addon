@@ -14,6 +14,7 @@ DEFAULT_LEVELS = (1.0, 3.0)
 REARM = 1.2  # уровень снова взводится, когда человек отъехал на 20% дальше его границы (защита от дрожания GPS)
 MAX_ACCURACY_METERS = 1600  # более грубым координатам не верим
 METERS_PER_MILE = 1609.344
+COOLDOWN_SECONDS = 30 * 60  # зоны с одним названием: тот же уровень не чаще раза в 30 минут
 
 
 def get_place(entity_id):
@@ -86,12 +87,14 @@ class ZoneAlerts:
             except Exception as e:
                 self._error("platforms", f"Зоны: не удалось определить, где iPhone, а где Android: {e}")
         cache, before = {}, json.dumps(self.state)
+        # зоны с одинаковым названием (например, несколько отелей) — одно уведомление на телефон и уровень
+        groups = {}
         for z in self.zones:
             zone = self._place(z["zone"], cache)
             if not zone:
                 continue
             levels = (float(z["radius_miles"]),) if z.get("radius_miles") else DEFAULT_LEVELS
-            for p in self.phones:
+            for n, p in enumerate(self.phones):
                 if z.get("person") and z["person"] != p["person"]:
                     continue
                 who = self._place(p["person"], cache)
@@ -103,31 +106,56 @@ class ZoneAlerts:
                 key = f"{p['person']}|{p['notify']}|{z['zone']}|{zone[0]:.5f},{zone[1]:.5f}|{levels}"
                 level, alert = next_level(self.state.get(key), miles, levels)
                 if alert:
-                    try:
-                        self._send(p, z, zone, miles, level)
-                    except Exception as e:
-                        self._error(f"send|{key}", f"Зоны: не удалось отправить {p['notify']}: {e}")
-                        continue  # уровень не запоминаем — повторим на следующей проверке
-                    self.log(f"Зона «{zone[2]}»: уведомление {who[2]} ({miles:.1f} mi)")
+                    groups.setdefault((n, zone[2].strip().casefold(), level), []).append((miles, z, zone, key, who))
+                else:
+                    self.state[key] = level
+
+        cooldown = self.state.setdefault("_cooldown", {})
+        now = time.time()
+        for (n, name, level), hits in groups.items():
+            p = self.phones[n]
+            hits.sort(key=lambda h: h[0])
+            miles, z, zone, _, who = hits[0]
+            # эти же места на этом или более близком уровне недавно уже были — не повторяем
+            ckey = f"{p['person']}|{p['notify']}|{name}"
+            recent = cooldown.get(ckey, {})
+            if not any(float(lv) <= level and now - ts < COOLDOWN_SECONDS for lv, ts in recent.items()):
+                try:
+                    self._send(p, z, zone, hits, level)
+                except Exception as e:
+                    self._error(f"send|{ckey}", f"Зоны: не удалось отправить {p['notify']}: {e}")
+                    continue  # уровни не запоминаем — повторим на следующей проверке
+                recent[str(level)] = now
+                cooldown[ckey] = recent
+                ids = ", ".join(h[1]["zone"] for h in hits)
+                self.log(f"Зона «{zone[2]}»: уведомление {who[2]} ({miles:.1f} mi; {ids})")
+            for _, _, _, key, _ in hits:
                 self.state[key] = level
+        for ckey in list(cooldown):  # старые отметки не копим
+            cooldown[ckey] = {lv: ts for lv, ts in cooldown[ckey].items() if now - ts < COOLDOWN_SECONDS}
+            if not cooldown[ckey]:
+                del cooldown[ckey]
         if json.dumps(self.state) != before:
             tmp = self.state_file.with_suffix(".tmp")
             tmp.write_text(json.dumps(self.state), encoding="utf-8")
             tmp.replace(self.state_file)
 
-    def _send(self, p, z, zone, miles, level):
+    def _send(self, p, z, zone, hits, level):
+        """hits — подъезды к зонам с одним названием, ближайшая первой."""
         unit = "мили" if level == 1 else "миль"
-        title = f"{'ВНИМАНИЕ! ' if level <= 1 else ''}{zone[2]} в радиусе {level:g} {unit}"
+        count = f" ({len(hits)} шт.)" if len(hits) > 1 else ""
+        title = f"{'ВНИМАНИЕ! ' if level <= 1 else ''}{zone[2]}{count} в радиусе {level:g} {unit}"
+        message = ", ".join(f"{h[0]:.1f}" for h in hits) + " mi от вас"
         link = f"https://maps.google.com/?q={zone[0]},{zone[1]}"
         data = {"tag": f"ice_zone_{z['zone']}", "ttl": 0, "priority": "high", "channel": "ICE Monitor",
                 "importance": "high", "clickAction": link, "url": link,
-                "actions": [{"action": "URI", "title": "Локация", "uri": link}],
+                "actions": [{"action": "URI", "title": "Ближайшая", "uri": link}],
                 "push": {"interruption-level": "time-sensitive"}}
         loud = level <= 1 and p.get("critical", True) is not False and z.get("critical", True) is not False
         if loud:
             data["push"] = {"interruption-level": "critical",
                             "sound": {"name": "default", "critical": 1, "volume": 1.0}}
-        geo_alerts.notify(p["notify"], title, f"{miles:.1f} mi от вас", data)
+        geo_alerts.notify(p["notify"], title, message, data)
         platform = p.get("platform") or (self.platforms or {}).get(p["notify"].removeprefix("notify."), "android")
         if loud and platform == "android":
             try:
