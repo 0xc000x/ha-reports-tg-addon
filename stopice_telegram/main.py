@@ -22,13 +22,15 @@ except Exception:
     PACIFIC = None
 LOCAL_TZ = PACIFIC or timezone(timedelta(hours=-8))  # время репортов stopice — тихоокеанское
 
-VERSION = "1.15.2"
+VERSION = "1.15.3"
 USER_AGENT = f"ICE-Monitor-HomeAssistant-Addon/{VERSION}"
 HERE = Path(__file__).resolve().parent
 OPTIONS_FILE = Path("/data/options.json")  # настройки add-on'а Home Assistant
 STATE_FILE = (Path("/data") if OPTIONS_FILE.exists() else HERE) / "seen.json"
 MAX_SEEN = 5000
 REQUEST_GAP = 5  # пауза между запросами к stopice, иначе срабатывает rate limit
+STOPICE_COOLDOWN = 300
+STOPICE_OUTAGE_CODES = {502, 503, 504, 520, 521, 522, 523, 524}
 ANTIFREEZE_URL = "https://antifreeze.app/api/sightings"
 DEFAULT_TG_CHANNELS = ["icetracking"]
 WEB_PORT = 8099  # Ingress: карта точек в интерфейсе Home Assistant
@@ -123,12 +125,30 @@ def clean_text(text):
 
 # --- stopice.net -------------------------------------------------------------
 
+class StopiceUnavailable(Exception):
+    """StopICE сообщил о сбое сервера или ещё находится на паузе."""
+
+
+_stopice_retry_at = 0
+
+
+def stopice_paused():
+    return time.monotonic() < _stopice_retry_at
+
+
 def fetch_stopice(cfg, loc, attempts=2):
     """Запрос к stopice; при обрыве, таймауте или rate limit — одна повторная попытка."""
+    global _stopice_retry_at
+    if stopice_paused():
+        raise StopiceUnavailable("опрос временно приостановлен")
     for attempt in range(attempts):
         try:
             return fetch_stopice_once(cfg, loc)
         except Exception as e:
+            if isinstance(e, urllib.error.HTTPError) and e.code in STOPICE_OUTAGE_CODES:
+                _stopice_retry_at = time.monotonic() + STOPICE_COOLDOWN
+                log(f"stopice: HTTP {e.code}, опрос приостановлен на {STOPICE_COOLDOWN} с")
+                raise StopiceUnavailable(f"HTTP {e.code}") from e
             if attempt + 1 >= attempts:
                 raise
             log(f"{loc.get('name') or 'Точка'}: stopice: {e}, повтор через {REQUEST_GAP} с")
@@ -573,6 +593,9 @@ def poll_once(cfg, state, locations, recent, pool=None):
     pool = [] if pool is None else pool  # все полученные репорты — для уведомлений по геопозиции
     counts = []
     for n, loc in enumerate(locations):
+        if stopice_paused():
+            counts.append("stopice: опрос приостановлен")
+            break
         if n:
             time.sleep(REQUEST_GAP)
         name = loc.get("name") or "Точка"
@@ -582,6 +605,9 @@ def poll_once(cfg, state, locations, recent, pool=None):
             counts.append(f"{name}: {len(alerts)}")
             remember(recent, reversed(alerts))
             process(cfg, state, loc, alerts, "locations")
+        except StopiceUnavailable:
+            counts.append("stopice: опрос приостановлен")
+            break
         except Exception as e:
             counts.append(f"{name}: ошибка")
             log(f"{name}: stopice: ошибка: {e}")
@@ -683,12 +709,16 @@ def check_geo_alerts(cfg, state, geo, pool):
     import web
     people = [p for p in cfg.get("geo_alerts") or [] if p.get("person") and p.get("notify")]
     for entity_id in dict.fromkeys(p["person"] for p in people):  # stopice — один раз на человека
+        if stopice_paused():
+            break
         try:
             where = geo_alerts.person_location(entity_id)
             if where:
                 time.sleep(REQUEST_GAP)
                 pool.extend(fetch_stopice(cfg, {"name": where[2], "latitude": where[0], "longitude": where[1],
                                                 "distance_miles": geo_alerts.RADIUS_MILES}))
+        except StopiceUnavailable:
+            break
         except Exception as e:
             log(f"Уведомления: stopice вокруг {entity_id}: ошибка: {e}")
     start = datetime.combine(datetime.now(LOCAL_TZ).date(), datetime.min.time(), tzinfo=LOCAL_TZ).timestamp()
