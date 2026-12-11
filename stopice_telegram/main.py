@@ -22,15 +22,13 @@ except Exception:
     PACIFIC = None
 LOCAL_TZ = PACIFIC or timezone(timedelta(hours=-8))  # время репортов stopice — тихоокеанское
 
-VERSION = "1.15.4"
+VERSION = "1.15.5"
 USER_AGENT = f"ICE-Monitor-HomeAssistant-Addon/{VERSION}"
 HERE = Path(__file__).resolve().parent
 OPTIONS_FILE = Path("/data/options.json")  # настройки add-on'а Home Assistant
 STATE_FILE = (Path("/data") if OPTIONS_FILE.exists() else HERE) / "seen.json"
 MAX_SEEN = 5000
 REQUEST_GAP = 5  # пауза между запросами к stopice, иначе срабатывает rate limit
-SOURCE_COOLDOWN = 300
-SOURCE_OUTAGE_CODES = {502, 503, 504, 520, 521, 522, 523, 524}
 ANTIFREEZE_URL = "https://antifreeze.app/api/sightings"
 DEFAULT_TG_CHANNELS = ["icetracking"]
 WEB_PORT = 8099  # Ingress: карта точек в интерфейсе Home Assistant
@@ -123,47 +121,9 @@ def clean_text(text):
     return SOURCE_SUFFIX.sub("", str(text or "").replace("\r\n", "\n")).strip()
 
 
-class SourceUnavailable(Exception):
-    """Источник сообщил об ошибке шлюза или ещё находится на паузе."""
-
-
-_source_retry_at = {}
-
-
-def source_paused(source):
-    return time.monotonic() < _source_retry_at.get(source, 0)
-
-
-def fetch_source(source, url):
-    if source_paused(source):
-        raise SourceUnavailable("опрос временно приостановлен")
-    try:
-        return http(url)
-    except urllib.error.HTTPError as error:
-        if error.code not in SOURCE_OUTAGE_CODES:
-            raise
-        _source_retry_at[source] = time.monotonic() + SOURCE_COOLDOWN
-        log(f"{source}: HTTP {error.code}, опрос приостановлен на {SOURCE_COOLDOWN} с")
-        raise SourceUnavailable(f"HTTP {error.code}") from error
-
-
 # --- stopice.net -------------------------------------------------------------
 
-def fetch_stopice(cfg, loc, attempts=2):
-    """Запрос к stopice; при обрыве, таймауте или rate limit — одна повторная попытка."""
-    for attempt in range(attempts):
-        try:
-            return fetch_stopice_once(cfg, loc)
-        except SourceUnavailable:
-            raise
-        except Exception as e:
-            if attempt + 1 >= attempts:
-                raise
-            log(f"{loc.get('name') or 'Точка'}: stopice: {e}, повтор через {REQUEST_GAP} с")
-            time.sleep(REQUEST_GAP)
-
-
-def fetch_stopice_once(cfg, loc):
+def fetch_stopice(cfg, loc):
     query = urllib.parse.urlencode({
         "key": cfg["stopice_api_key"],
         "recentalerts": 1,
@@ -171,7 +131,7 @@ def fetch_stopice_once(cfg, loc):
         "long": loc["longitude"],
         "distance": loc["distance_miles"],
     })
-    data = json.loads(fetch_source("stopice", "https://stopice.net/api/?" + query), strict=False)
+    data = json.loads(http("https://stopice.net/api/?" + query), strict=False)
     if "error" in data:
         raise RuntimeError(f"API: {data['error']}")
     alerts = []
@@ -179,6 +139,18 @@ def fetch_stopice_once(cfg, loc):
         if key.startswith("DATASET-ALERT") and isinstance(value, list):
             alerts.extend(normalize_stopice(a) for a in value if isinstance(a, dict) and a.get("id"))
     return alerts  # свежие первыми
+
+
+def fetch_stopice_point(cfg, loc, first_results):
+    """Запоминаем исход только первых двух запросов StopICE за цикл."""
+    success = False
+    try:
+        alerts = fetch_stopice(cfg, loc)
+        success = True
+        return alerts
+    finally:
+        if len(first_results) < 2:
+            first_results.append(success)
 
 
 def parse_stopice_time(value):
@@ -217,7 +189,7 @@ def normalize_stopice(a):
 # --- antifreeze.app ----------------------------------------------------------
 
 def fetch_antifreeze():
-    data = json.loads(fetch_source("antifreeze", ANTIFREEZE_URL))
+    data = json.loads(http(ANTIFREEZE_URL))
     if not isinstance(data, list):
         raise RuntimeError(f"antifreeze: неожиданный ответ {str(data)[:200]}")
     sightings = []
@@ -293,7 +265,7 @@ def tg_field(text, label):
 def fetch_telegram_channel(channel):
     """Последние посты публичного канала из его открытой веб-версии (без аккаунта Telegram)."""
     channel = channel.strip().lstrip("@").replace("https://t.me/", "").strip("/")
-    page = fetch_source(f"t.me/{channel.lower()}", f"https://t.me/s/{urllib.parse.quote(channel)}")
+    page = http(f"https://t.me/s/{urllib.parse.quote(channel)}")
     reports = []
     for block in page.split('class="tgme_widget_message_wrap')[1:]:
         post = re.search(r'data-post="([^"]+)"', block)
@@ -597,28 +569,24 @@ def remember(recent, alerts):
         recent.popitem(last=False)
 
 
-def poll_once(cfg, state, locations, recent, pool=None):
-    pool = [] if pool is None else pool  # все полученные репорты — для уведомлений по геопозиции
+def poll_once(cfg, state, locations, recent, pool, first_stopice_results):
     counts = []
     for n, loc in enumerate(locations):
-        if source_paused("stopice"):
-            counts.append("stopice: опрос приостановлен")
-            break
         if n:
             time.sleep(REQUEST_GAP)
         name = loc.get("name") or "Точка"
         try:
-            alerts = fetch_stopice(cfg, loc)
+            alerts = fetch_stopice_point(cfg, loc, first_stopice_results)
             pool.extend(alerts)
             counts.append(f"{name}: {len(alerts)}")
             remember(recent, reversed(alerts))
             process(cfg, state, loc, alerts, "locations")
-        except SourceUnavailable:
-            counts.append("stopice: опрос приостановлен")
-            break
         except Exception as e:
             counts.append(f"{name}: ошибка")
             log(f"{name}: stopice: ошибка: {e}")
+            if first_stopice_results == [False, False]:
+                counts.append("stopice: остальные точки пропущены до следующего цикла")
+                break
 
     if cfg.get("antifreeze_enabled"):
         try:
@@ -632,8 +600,6 @@ def poll_once(cfg, state, locations, recent, pool=None):
                 remember(recent, reversed(near))
                 process(cfg, state, loc, near, "af_locations")
             counts.append(f"antifreeze: {matched} в зонах из {len(sightings)}")
-        except SourceUnavailable:
-            counts.append("antifreeze: опрос приостановлен")
         except Exception as e:
             counts.append("antifreeze: ошибка")
             log(f"antifreeze: ошибка: {e}")
@@ -653,8 +619,6 @@ def poll_once(cfg, state, locations, recent, pool=None):
                 state.setdefault(f"tg_locations:{channel}", [])
                 process(cfg, state, loc, near, f"tg_locations:{channel}")
             counts.append(f"t.me/{channel}: {matched} в зонах из {len(reports)}")
-        except SourceUnavailable:
-            counts.append(f"t.me/{channel}: опрос приостановлен")
         except Exception as e:
             counts.append(f"t.me/{channel}: ошибка")
             log(f"t.me/{channel}: ошибка: {e}")
@@ -715,22 +679,21 @@ def announce_update(cfg, state):
     save_state(state)
 
 
-def check_geo_alerts(cfg, state, geo, pool):
+def check_geo_alerts(cfg, state, geo, pool, first_stopice_results):
     """Уведомления по геопозиции: к репортам из зон добавляем stopice вокруг каждого человека."""
     import geo_alerts
     import web
     people = [p for p in cfg.get("geo_alerts") or [] if p.get("person") and p.get("notify")]
     for entity_id in dict.fromkeys(p["person"] for p in people):  # stopice — один раз на человека
-        if source_paused("stopice"):
+        if first_stopice_results == [False, False]:
             break
         try:
             where = geo_alerts.person_location(entity_id)
             if where:
                 time.sleep(REQUEST_GAP)
-                pool.extend(fetch_stopice(cfg, {"name": where[2], "latitude": where[0], "longitude": where[1],
-                                                "distance_miles": geo_alerts.RADIUS_MILES}))
-        except SourceUnavailable:
-            break
+                loc = {"name": where[2], "latitude": where[0], "longitude": where[1],
+                       "distance_miles": geo_alerts.RADIUS_MILES}
+                pool.extend(fetch_stopice_point(cfg, loc, first_stopice_results))
         except Exception as e:
             log(f"Уведомления: stopice вокруг {entity_id}: ошибка: {e}")
     start = datetime.combine(datetime.now(LOCAL_TZ).date(), datetime.min.time(), tzinfo=LOCAL_TZ).timestamp()
@@ -819,9 +782,10 @@ def main():
         cycle_start = time.monotonic()
         locations = cfg["locations"]  # могли поменяться через карту
         pool = []
-        counts = poll_once(cfg, state, locations, runtime["recent"], pool)
+        first_stopice_results = []
+        counts = poll_once(cfg, state, locations, runtime["recent"], pool, first_stopice_results)
         if geo:
-            check_geo_alerts(cfg, state, geo, pool)
+            check_geo_alerts(cfg, state, geo, pool, first_stopice_results)
         try:
             save_recent(runtime["recent"])
         except OSError as e:
